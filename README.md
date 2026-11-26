@@ -129,7 +129,7 @@ python -m pip install -r frontend/requirements.txt
 python -m streamlit run frontend/app.py
 ```
 
-Open http://localhost:8501. Leave `QDRANT_URL` empty to run Qdrant locally with no server. To use the hosted API instead of a local one, set `BACKEND_URL` (for example `https://querygenie-ai-backend.onrender.com`). To try your own CSV locally, set `ENABLE_UPLOAD=true` before starting the frontend.
+Open http://localhost:8501, then log in or create an account. The interface uses a consistent dark navy theme with blue accents. Upload one or more CSV or Excel (`.xlsx`/`.xls`) files to ask questions about your own datasets; suggested questions appear below the question box and are tailored to the selected dataset. Leave `QDRANT_URL` empty to run Qdrant locally with no server. To use the hosted API instead of a local one, set `BACKEND_URL` (for example `https://querygenie-ai-backend.onrender.com`). Upload controls are enabled by default; set `ENABLE_UPLOAD=false` to hide them. Uploading is disabled by default on production backends; set `ALLOW_UPLOADS=true` on the backend only if you intend to accept user uploads. Without an uploaded file, the app uses the built-in demo dataset.
 
 ```bash
 python -m pytest tests               # 64 tests: API, retrieval, validator, executor
