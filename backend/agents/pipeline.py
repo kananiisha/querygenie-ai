@@ -3,7 +3,9 @@ Full agent pipeline with query result caching and confidence scoring.
 """
 
 from backend.schema_indexer.retrieve_schema import get_relevant_tables
-from backend.agents.validator import generate_safe_sql
+import time
+
+from backend.agents.validator import generate_safe_sql_with_retries
 from backend.agents.executor import execute_query
 from backend.agents.explainer import explain_result
 
@@ -70,6 +72,8 @@ def run_pipeline(question: str, table_hint: str | None = None) -> dict:
         cached["cached"] = True
         return cached
 
+    t_start = time.perf_counter()
+
     # Step 1: Retrieve schema
     schema_context = get_relevant_tables(question, top_k=SCHEMA_TOP_K)
 
@@ -84,30 +88,21 @@ def run_pipeline(question: str, table_hint: str | None = None) -> dict:
                 "score": 0.8,
             })
 
-    # Step 2 + 3: Generate + validate SQL (track retries for confidence)
-    retry_count = 0
-    try:
-        from backend.agents.validator import generate_safe_sql as _gen
-        # Monkey-patch to count retries
-        original_generate = __import__("backend.agents.sql_generator", fromlist=["generate_sql"]).generate_sql
-        call_count = [0]
-        def counting_generate(q, ctx, feedback=None):
-            if feedback:
-                call_count[0] += 1
-            return original_generate(q, ctx, feedback=feedback)
-        import backend.agents.sql_generator as _mod
-        _mod.generate_sql = counting_generate
-        sql = _gen(question, schema_context)
-        _mod.generate_sql = original_generate
-        retry_count = call_count[0]
-    except Exception:
-        sql = generate_safe_sql(question, schema_context)
+    t_retrieved = time.perf_counter()
+
+    # Step 2 + 3: Generate + validate SQL. The validator reports how many retries it needed.
+    sql, retry_count = generate_safe_sql_with_retries(question, schema_context)
+
+    t_generated = time.perf_counter()
 
     # Step 4: Execute
     results = execute_query(sql)
+    t_executed = time.perf_counter()
 
     # Step 5: Explain
     answer = explain_result(question, sql, results)
+
+    t_explained = time.perf_counter()
 
     # Step 6: Calculate confidence
     confidence = calculate_confidence(schema_context, sql, results, retry_count)
@@ -119,6 +114,12 @@ def run_pipeline(question: str, table_hint: str | None = None) -> dict:
         "answer": answer,
         "confidence": confidence,
         "retries": retry_count,
+        "timings": {
+            "retrieval": round(t_retrieved - t_start, 2),
+            "sql_generation": round(t_generated - t_retrieved, 2),
+            "execution": round(t_executed - t_generated, 2),
+            "explanation": round(t_explained - t_executed, 2),
+        },
         "cached": False,
     }
 

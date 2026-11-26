@@ -148,21 +148,32 @@ def validate_sql(sql: str, allowed_tables=_AUTO) -> tuple[bool, str]:
     return True, ""
 
 
-def generate_safe_sql(question: str, schema_context: list[dict], max_retries: int = 2) -> str:
+def generate_safe_sql_with_retries(
+    question: str,
+    schema_context: list[dict],
+    max_retries: int = 2,
+    allowed_tables=_AUTO,
+    generic: bool = False,
+) -> tuple[str, int]:
     """
     Calls the SQL Generator, validates the result, and retries WITH
-    FEEDBACK if the query fails validation. Raises UnsafeQueryError if
-    no safe query is produced within max_retries attempts.
+    FEEDBACK if the query fails validation. Returns (sql, retries_used),
+    where retries_used is 0 when the first attempt was accepted.
+    Raises UnsafeQueryError if no safe query is produced within max_retries retries.
+
+    allowed_tables: tables the query may read (a set), None for no restriction, or omitted to decide
+    from the environment. generic=True is for user-uploaded datasets.
     """
     feedback = None
     last_reason = ""
+    extra = {"generic": True} if generic else {}
 
     for attempt in range(max_retries + 1):
-        sql = generate_sql(question, schema_context, feedback=feedback)
+        sql = generate_sql(question, schema_context, feedback=feedback, **extra)
         sql = normalize_sqlite_sql(sql)
-        is_valid, reason = validate_sql(sql)
+        is_valid, reason = validate_sql(sql, allowed_tables=allowed_tables)
         if is_valid:
-            return sql
+            return sql, attempt
         last_reason = reason
         feedback = (
             f"Your previous query was rejected: {reason} "
@@ -173,6 +184,12 @@ def generate_safe_sql(question: str, schema_context: list[dict], max_retries: in
         f"Could not generate a safe query after {max_retries + 1} attempts. "
         f"Last rejection reason: {last_reason}"
     )
+
+
+def generate_safe_sql(question: str, schema_context: list[dict], max_retries: int = 2) -> str:
+    """Same as generate_safe_sql_with_retries, returning only the SQL string."""
+    sql, _ = generate_safe_sql_with_retries(question, schema_context, max_retries)
+    return sql
 
 
 if __name__ == "__main__":
