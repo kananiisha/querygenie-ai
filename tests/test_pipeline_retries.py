@@ -69,3 +69,17 @@ def test_second_identical_question_is_served_from_cache(monkeypatch):
     again = pipeline.run_pipeline("how many customers?")
     assert again["cached"] is True
     assert len(calls) == 1
+
+
+def test_pipeline_reports_the_active_agent(monkeypatch):
+    script_generator(monkeypatch, ["SELECT COUNT(*) FROM customers"])
+    agents = []
+
+    pipeline.run_pipeline("how many customers?", progress_callback=agents.append)
+
+    assert agents == [
+        "Schema Retriever",
+        "SQL Generator + Validator",
+        "Query Executor",
+        "Explainer",
+    ]

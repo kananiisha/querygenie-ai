@@ -1,7 +1,9 @@
 import html
 import io
+import json
 import os
 import time
+from collections.abc import Callable
 
 import pandas as pd
 import requests
@@ -68,10 +70,10 @@ DEMO_SUGGESTIONS = [
 # -----------------------------------------------------------------------------
 # SESSION STATE INITIALIZATION
 # -----------------------------------------------------------------------------
-st.session_state.setdefault("dataset_mode", "DEMO")  # "DEMO" or "BYOD" (BYOD only when ENABLE_UPLOAD)
 st.session_state.setdefault("chat_history", [])
 st.session_state.setdefault("last_response", None)
 st.session_state.setdefault("uploaded_tables", {})  # file name -> {"df": DataFrame, "table": backend table name}
+st.session_state.setdefault("dataset_uploader_version", 0)
 st.session_state.setdefault("query_input", "")
 st.session_state.setdefault("auth_token", "")
 st.session_state.setdefault("auth_email", "")
@@ -83,10 +85,10 @@ def clear_query_state():
     st.session_state["query_input"] = ""
 
 
-def set_mode(mode: str):
-    if st.session_state.dataset_mode != mode:
-        st.session_state.dataset_mode = mode
-        clear_query_state()
+def use_demo_dataset():
+    st.session_state.uploaded_tables = {}
+    st.session_state.dataset_uploader_version += 1
+    clear_query_state()
 
 
 def set_question(question: str):
@@ -166,8 +168,8 @@ st.markdown(
         --surface-alt: #17243A;
         --text: #E6EDF7;
         --muted: #9AAAC0;
-        --primary: #2563EB;
-        --primary-hover: #1D4ED8;
+        --primary: #38BDF8;
+        --primary-hover: #0EA5E9;
         --border: #26364F;
         --code-bg: #080D18;
     }
@@ -202,7 +204,7 @@ st.markdown(
     }
 
     div[data-testid="stCodeBlock"] span {
-        color: #93C5FD !important;
+        color: #7DD3FC !important;
         font-family: 'JetBrains Mono', monospace !important;
     }
 
@@ -291,7 +293,7 @@ st.markdown(
         border: none !important;
         border-radius: 8px !important;
         padding: 10px 18px !important;
-        box-shadow: 0 2px 6px rgba(29, 78, 216, 0.16) !important;
+        box-shadow: 0 2px 6px rgba(14, 165, 233, 0.16) !important;
         transition: all 0.2s ease-in-out !important;
     }
     div[data-testid="stFormSubmitButton"] button *,
@@ -303,7 +305,7 @@ st.markdown(
     div[data-testid="stFormSubmitButton"] > button:hover {
         background: var(--primary-hover) !important;
         transform: translateY(-1px) !important;
-        box-shadow: 0 4px 10px rgba(29, 78, 216, 0.22) !important;
+        box-shadow: 0 4px 10px rgba(14, 165, 233, 0.22) !important;
     }
 
     .glass-card {
@@ -322,14 +324,27 @@ st.markdown(
         border: 1px solid var(--border);
     }
     .stTabs [aria-selected="true"] {
-        background-color: #1A2B48 !important;
+        background-color: #102B40 !important;
         color: var(--primary) !important;
-        border: 1px solid #315A9F !important;
+        border: 1px solid #1675A5 !important;
     }
 
     section[data-testid="stSidebar"] {
         background-color: #0A1322 !important;
         border-right: 1px solid var(--border) !important;
+    }
+
+    a, a:visited {
+        color: #7DD3FC !important;
+    }
+
+    input:focus, textarea:focus, [data-baseweb="select"]:focus-within {
+        border-color: var(--primary) !important;
+        box-shadow: 0 0 0 1px var(--primary) !important;
+    }
+
+    [data-testid="stProgressBar"] > div > div {
+        background-color: var(--primary) !important;
     }
 
     [data-testid="stAlert"] {
@@ -370,35 +385,59 @@ def wake_backend(attempts: int = 30) -> bool:
     return False
 
 
-def run_query(question: str, table_hint: str | None = None):
+def run_query(
+    question: str,
+    table_hint: str | None = None,
+    on_agent: Callable[[str], None] | None = None,
+):
     """Calls the backend. Returns (result, None) on success or (None, user-facing message) on failure."""
     payload = {"question": question}
     if table_hint:
         payload["table_hint"] = table_hint
     try:
-        resp = requests.post(
-            f"{BACKEND_URL}/query",
+        with requests.post(
+            f"{BACKEND_URL}/query/stream",
             json=payload,
             headers=auth_headers(),
-            timeout=120,
-        )
+            timeout=(10, 180),
+            stream=True,
+        ) as resp:
+            if resp.status_code != 200:
+                try:
+                    detail = resp.json().get("detail", "")
+                except (ValueError, AttributeError):
+                    detail = ""
+                if resp.status_code == 429:
+                    return None, detail or "Demo limit reached. Please try again later."
+                if resp.status_code == 422:
+                    return None, "Please enter a valid question."
+                return None, detail or "The question could not be processed. Try rephrasing it, or pick a suggested question."
+
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    return None, "The server returned an invalid progress update. Please try again."
+                if event.get("type") == "agent":
+                    agent = event.get("agent")
+                    if not isinstance(agent, str) or not agent:
+                        return None, "The server returned an incomplete progress update. Please try again."
+                    if on_agent:
+                        on_agent(agent)
+                elif event.get("type") == "result":
+                    result = event.get("result")
+                    if isinstance(result, dict):
+                        return result, None
+                    return None, "The server returned an incomplete query result. Please try again."
+                elif event.get("type") == "error":
+                    return None, event.get("detail", "The question could not be processed. Please try again.")
+            return None, "The server ended the query before returning a result. Please try again."
     except requests.exceptions.Timeout:
         return None, "The server took too long to answer. Please try again."
     except Exception:
         return None, "Could not reach the demo server. Please try again in a minute."
-
-    if resp.status_code == 200:
-        return resp.json(), None
-
-    try:
-        detail = resp.json().get("detail", "")
-    except Exception:
-        detail = ""
-    if resp.status_code == 429:
-        return None, detail or "Demo limit reached. Please try again later."
-    if resp.status_code == 422:
-        return None, "Please enter a valid question."
-    return None, detail or "The question could not be processed. Try rephrasing it, or pick a suggested question."
 
 
 def upload_to_backend(file):
@@ -438,8 +477,8 @@ if not st.session_state.auth_token:
         <style>
         .stApp {
             background:
-                radial-gradient(ellipse at 18% 18%, rgba(59, 130, 246, 0.46), transparent 42%),
-                linear-gradient(135deg, #123E78 0%, #102A56 55%, #0B1935 100%) !important;
+                radial-gradient(ellipse at 18% 18%, rgba(56, 189, 248, 0.3), transparent 42%),
+                linear-gradient(135deg, #12334A 0%, #102A40 55%, #0B1935 100%) !important;
         }
         [data-testid="stMainBlockContainer"] {
             max-width: 100% !important;
@@ -490,14 +529,14 @@ if not st.session_state.auth_token:
             border-radius: 10px !important;
         }
         .st-key-auth-card [aria-selected="true"] {
-            background: #2563EB !important;
+            background: #0EA5E9 !important;
             color: #ffffff !important;
             border: 0 !important;
         }
         .st-key-auth-card [aria-selected="true"] p { color: #ffffff !important; }
         .st-key-auth-card [data-testid="stFormSubmitButton"] button,
         .st-key-auth-card [data-testid="stFormSubmitButton"] button * {
-            background: #2563EB !important;
+            background: #0EA5E9 !important;
             color: #ffffff !important;
             border-radius: 10px !important;
             box-shadow: none !important;
@@ -622,53 +661,50 @@ st.markdown(
 )
 
 # -----------------------------------------------------------------------------
-# DATASET MODE
+# DATASET SELECTION
 # -----------------------------------------------------------------------------
 if ENABLE_UPLOAD:
-    st.markdown("#### ⚙️ Choose dataset")
-    col_demo, col_byod = st.columns(2)
-    with col_demo:
-        st.button("🗄️ Demo database", key="btn_demo", use_container_width=True, on_click=set_mode, args=("DEMO",))
-    with col_byod:
-        st.button("📤 Upload your own data", key="btn_byod", use_container_width=True, on_click=set_mode, args=("BYOD",))
-    st.caption(f"Current dataset: **{'Demo database' if st.session_state.dataset_mode == 'DEMO' else 'Your uploaded files'}**")
-
-    if st.session_state.dataset_mode == "BYOD":
-        uploaded_files = st.file_uploader(
-            "Upload one or more datasets (.csv, .xlsx, .xls)",
-            type=["csv", "xlsx", "xls"],
-            accept_multiple_files=True,
-            key="main_byod_uploader",
-        )
-        for file in uploaded_files or []:
-            known = st.session_state.uploaded_tables.get(file.name)
-            if known and known["size"] == file.size:
-                continue  # already uploaded in this session
-            try:
-                file_bytes = io.BytesIO(file.getvalue())
-                if file.name.lower().endswith(".csv"):
-                    preview = pd.read_csv(file_bytes, nrows=5000)
-                else:
-                    preview = pd.read_excel(file_bytes, nrows=5000)
-            except (ValueError, OSError, pd.errors.ParserError) as exc:
-                st.error(f"{file.name} could not be previewed: {exc}")
-                continue
-            with st.spinner(f"Uploading {file.name}..."):
-                metadata, err = upload_to_backend(file)
-            if err:
-                st.error(f"{file.name}: {err}")
+    st.markdown("#### ⚙️ Choose your data")
+    st.caption("Upload CSV or Excel files to use your own data. If you skip this, we’ll use the demo database.")
+    uploaded_files = st.file_uploader(
+        "Optional: upload one or more datasets (.csv, .xlsx, .xls)",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True,
+        key=f"main_dataset_uploader_{st.session_state.dataset_uploader_version}",
+    )
+    for file in uploaded_files or []:
+        known = st.session_state.uploaded_tables.get(file.name)
+        if known and known["size"] == file.size:
+            continue  # already uploaded in this session
+        try:
+            file_bytes = io.BytesIO(file.getvalue())
+            if file.name.lower().endswith(".csv"):
+                preview = pd.read_csv(file_bytes, nrows=5000)
             else:
-                st.session_state.uploaded_tables[file.name] = {
-                    "df": preview,
-                    "table": metadata["table_name"],
-                    "size": file.size,
-                    "rows": metadata.get("rows", len(preview)),
-                }
-        if st.session_state.uploaded_tables:
-            st.success("Ready: " + ", ".join(f"`{n}`" for n in st.session_state.uploaded_tables))
+                preview = pd.read_excel(file_bytes, nrows=5000)
+        except (ValueError, OSError, pd.errors.ParserError) as exc:
+            st.error(f"{file.name} could not be previewed: {exc}")
+            continue
+        with st.spinner(f"Uploading {file.name}..."):
+            metadata, err = upload_to_backend(file)
+        if err:
+            st.error(f"{file.name}: {err}")
+        else:
+            st.session_state.uploaded_tables[file.name] = {
+                "df": preview,
+                "table": metadata["table_name"],
+                "size": file.size,
+                "rows": metadata.get("rows", len(preview)),
+            }
 
-BYOD_ACTIVE = ENABLE_UPLOAD and st.session_state.dataset_mode == "BYOD"
 uploaded_dfs = {v["table"]: v["df"] for v in st.session_state.uploaded_tables.values() if v.get("table")}
+BYOD_ACTIVE = ENABLE_UPLOAD and bool(uploaded_dfs)
+if BYOD_ACTIVE:
+    st.caption(f"Current dataset: **Your uploaded files** — {', '.join(st.session_state.uploaded_tables)}")
+    st.button("Use demo dataset instead", key="use_demo_dataset", on_click=use_demo_dataset)
+    st.success("Uploaded data is ready to query.")
+else:
+    st.caption("Current dataset: **Demo database**")
 
 st.markdown("<br>", unsafe_allow_html=True)
 
@@ -724,8 +760,16 @@ with tab_query:
             st.warning("Please type a question or pick one of the suggestions.")
         elif wake_backend():
             t0 = time.time()
-            with st.status("Running the pipeline: schema retrieval → SQL generation → validation → execution → explanation", expanded=False) as status:
-                res, err = run_query(question, table_hint)
+            with st.status("Starting the agent pipeline", expanded=True) as status:
+                res, err = run_query(
+                    question,
+                    table_hint,
+                    on_agent=lambda agent: status.update(
+                        label=f"Running agent: {agent}",
+                        state="running",
+                        expanded=True,
+                    ),
+                )
                 if err:
                     status.update(label="The pipeline could not answer", state="error")
                 else:
@@ -747,8 +791,8 @@ with tab_query:
         answer_text = html.escape(res.get("answer") or res.get("conclusion") or "Analysis generated successfully.")
         st.markdown(
             f"""
-            <div class="glass-card" style="border-left: 4px solid #60A5FA; padding: 22px;">
-                <h3 style="color: #93C5FD; margin-top: 0;">💡 Answer</h3>
+            <div class="glass-card" style="border-left: 4px solid #38BDF8; padding: 22px;">
+                <h3 style="color: #7DD3FC; margin-top: 0;">💡 Plain-English answer</h3>
                 <p style="font-size: 1.1rem; line-height: 1.6; color: #E6EDF7;">{answer_text}</p>
             </div>
             """,
@@ -762,16 +806,15 @@ with tab_query:
                 "This is a heuristic (schema match, validation retries, non-empty result), not a measured accuracy."
             )
 
-        with st.expander("🔍 Generated SQL and result table", expanded=False):
-            st.markdown("##### 💻 Generated SQL")
-            st.code(res.get("sql", "-- No SQL produced"), language="sql")
+        st.markdown("#### 💻 Generated SQL query")
+        st.code(res.get("sql", "-- No SQL produced"), language="sql")
 
-            st.markdown("##### 📊 Result")
-            data = res.get("data") or res.get("results") or []
-            if data:
-                st.dataframe(pd.DataFrame(data), use_container_width=True, height=280)
-            else:
-                st.warning("The query returned zero rows.")
+        st.markdown("#### 📊 Result table")
+        data = res.get("data") or res.get("results") or []
+        if data:
+            st.dataframe(pd.DataFrame(data), use_container_width=True, height=280)
+        else:
+            st.warning("The query returned zero rows.")
 
 with tab_schema:
     st.markdown("##### 🗺️ Schema")
@@ -804,8 +847,14 @@ with tab_logs:
             st.markdown(f"**Question #{len(st.session_state.chat_history) - idx}:** `{log['query']}`")
             answer_text = log["response"].get("answer") or log["response"].get("conclusion") or ""
             st.text(f"Answer: {answer_text}")
-            with st.expander("View SQL"):
+            with st.expander("Generated SQL query"):
                 st.code(log["response"].get("sql", ""), language="sql")
+            with st.expander("Result table"):
+                data = log["response"].get("data") or log["response"].get("results") or []
+                if data:
+                    st.dataframe(pd.DataFrame(data), use_container_width=True, height=280)
+                else:
+                    st.warning("The query returned zero rows.")
             st.caption(f"Time: {log['time']}s")
             st.divider()
     else:

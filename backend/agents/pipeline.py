@@ -2,9 +2,10 @@
 Full agent pipeline with query result caching and confidence scoring.
 """
 
-from backend.schema_indexer.retrieve_schema import get_relevant_tables
+from collections.abc import Callable
 import time
 
+from backend.schema_indexer.retrieve_schema import get_relevant_tables
 from backend.agents.validator import generate_safe_sql_with_retries
 from backend.agents.executor import execute_query
 from backend.agents.explainer import explain_result
@@ -61,13 +62,19 @@ def calculate_confidence(schema_context: list, sql: str, results: list, retry_co
     }
 
 
-def run_pipeline(question: str, table_hint: str | None = None) -> dict:
+def run_pipeline(
+    question: str,
+    table_hint: str | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict:
     """
     Runs the full 5-agent pipeline with caching and confidence scoring.
     """
     cache_key = f"{question.strip().lower()}::{table_hint or 'demo'}"
     if cache_key in _query_cache:
         print(f"Cache hit: '{question}'")
+        if progress_callback:
+            progress_callback("Using cached result")
         cached = _query_cache[cache_key].copy()
         cached["cached"] = True
         return cached
@@ -75,6 +82,8 @@ def run_pipeline(question: str, table_hint: str | None = None) -> dict:
     t_start = time.perf_counter()
 
     # Step 1: Retrieve schema
+    if progress_callback:
+        progress_callback("Schema Retriever")
     schema_context = get_relevant_tables(question, top_k=SCHEMA_TOP_K)
 
     if table_hint:
@@ -91,15 +100,21 @@ def run_pipeline(question: str, table_hint: str | None = None) -> dict:
     t_retrieved = time.perf_counter()
 
     # Step 2 + 3: Generate + validate SQL. The validator reports how many retries it needed.
+    if progress_callback:
+        progress_callback("SQL Generator + Validator")
     sql, retry_count = generate_safe_sql_with_retries(question, schema_context)
 
     t_generated = time.perf_counter()
 
     # Step 4: Execute
+    if progress_callback:
+        progress_callback("Query Executor")
     results = execute_query(sql)
     t_executed = time.perf_counter()
 
     # Step 5: Explain
+    if progress_callback:
+        progress_callback("Explainer")
     answer = explain_result(question, sql, results)
 
     t_explained = time.perf_counter()

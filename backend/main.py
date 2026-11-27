@@ -1,18 +1,22 @@
 """
 FastAPI application — main entry point.
 """
+import asyncio
+import json
 import os
 import time
 from collections import defaultdict, deque
+from queue import Empty, Queue
 
 from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
-from backend.database import get_db, init_db, QueryLog
+from backend.database import get_db, init_db, QueryLog, SessionLocal
 from backend.auth import (
     hash_password,
     verify_password,
@@ -268,6 +272,7 @@ def query(req: QueryRequest, db: Session = Depends(get_db), user: dict = Depends
             "answer": output["answer"],
             "conclusion": output["answer"],
             "confidence": output.get("confidence", {}),
+            "timings": output.get("timings", {}),
             "cached": output.get("cached", False),
             "status": "success",
         }
@@ -277,6 +282,78 @@ def query(req: QueryRequest, db: Session = Depends(get_db), user: dict = Depends
         db.add(log)
         db.commit()
         raise HTTPException(status_code=500, detail=_public_error(e))
+
+
+def _record_query(question: str, generated_sql: str | None, status: str):
+    db = SessionLocal()
+    try:
+        db.add(QueryLog(question=question, generated_sql=generated_sql, status=status))
+        db.commit()
+    finally:
+        db.close()
+
+
+@app.post("/query/stream", dependencies=[Depends(rate_limit)])
+async def query_stream(req: QueryRequest, user: dict = Depends(decode_token)):
+    async def stream_events():
+        from backend.agents.pipeline import run_pipeline
+
+        progress = Queue()
+        pipeline_task = asyncio.create_task(
+            asyncio.to_thread(run_pipeline, req.question, req.table_hint, progress.put)
+        )
+        event_loop = asyncio.get_running_loop()
+        last_keepalive = event_loop.time()
+
+        while not pipeline_task.done():
+            try:
+                agent = progress.get_nowait()
+            except Empty:
+                await asyncio.sleep(0.1)
+                if event_loop.time() - last_keepalive >= 15:
+                    yield ": keep-alive\n\n"
+                    last_keepalive = event_loop.time()
+            else:
+                event = jsonable_encoder({"type": "agent", "agent": agent})
+                yield f"data: {json.dumps(event)}\n\n"
+                last_keepalive = event_loop.time()
+
+        while True:
+            try:
+                agent = progress.get_nowait()
+            except Empty:
+                break
+            event = jsonable_encoder({"type": "agent", "agent": agent})
+            yield f"data: {json.dumps(event)}\n\n"
+
+        try:
+            output = await pipeline_task
+            await asyncio.to_thread(_record_query, req.question, output["sql"], "success")
+            result = {
+                "question": output["question"],
+                "sql": output["sql"],
+                "results": output["results"],
+                "data": output["results"],
+                "answer": output["answer"],
+                "conclusion": output["answer"],
+                "confidence": output.get("confidence", {}),
+                "timings": output.get("timings", {}),
+                "cached": output.get("cached", False),
+                "status": "success",
+            }
+            event = jsonable_encoder({"type": "result", "result": result})
+            yield f"data: {json.dumps(event)}\n\n"
+        except Exception as exc:
+            await asyncio.to_thread(_record_query, req.question, None, "failed")
+            event = jsonable_encoder({"type": "error", "detail": _public_error(exc)})
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
 
 @app.get("/query/history")
 def query_history(db: Session = Depends(get_db), user: dict = Depends(decode_token)):
